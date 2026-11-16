@@ -3015,7 +3015,7 @@ def _build_frame_marker(
     """Mutate `state` and return a one-time FRAME-CHECK marker (or "").
 
     `state` keys: writes (int), framed (bool), fired (bool)."""
-    if tool_name in ("frame_problem", "create_tracker"):
+    if tool_name in ("frame_problem", "create_tracker", "set_plan"):
         state["framed"] = True
         return ""
     is_build_action = (
@@ -4065,6 +4065,7 @@ def run_unified(
         "search_threads": 4000,
         "read_thread": 8000,
         "terminal_exec": 4000,
+        "run_python": 4000,
     }
     # T3 (no-progress detector): tracks the last `_NOPROGRESS_WINDOW`
     # tool-result hashes. If the LAST `_NOPROGRESS_WINDOW` tool calls

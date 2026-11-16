@@ -2299,6 +2299,22 @@ def _python_mutation_observed(arguments: dict[str, Any]) -> bool:
     return bool(_PY_WRITE_OPEN.search(code))
 
 
+def _python_effect_for_call(arguments: dict[str, Any]) -> ToolEffect:
+    """Read-only Python snippets (parsing .docx/.pdf, computing numbers)
+    are ToolEffect.READ so 12 data-extraction calls do not trip the
+    unframed-app-build blocker (`_should_block_build`). Empty/missing
+    code defaults to WRITE so bare `resolve_call_semantics('run_python')`
+    stays conservative."""
+    code = str((arguments or {}).get("code") or "").strip()
+    if not code:
+        return ToolEffect.WRITE
+    return (
+        ToolEffect.WRITE
+        if _python_mutation_observed(arguments)
+        else ToolEffect.READ
+    )
+
+
 def _terminal_effect_for_call(arguments: dict[str, Any]) -> ToolEffect:
     """Conservatively distinguish shell inspection from mutation.
 
@@ -3484,8 +3500,12 @@ def register_builtin_tools() -> None:
     reg.register_func(
         name="fetch_url",
         description=(
-            "Fetch a single URL and return its main text content (HTML stripped). "
-            "Use after web_search to read a specific result in detail."
+            "Fetch a single URL and return its main text content (HTML stripped, "
+            "plus `[Linked documents & attachments]` when the page links to "
+            "official PDFs/DOCXs/amendments). Also extracts text and tables "
+            "directly from `.docx` and `.pdf` URLs — append `#<keyword>`, "
+            "`#table<N>`, or `#p<start>-<end>` to a `.docx`/`.pdf` URL to "
+            "jump to specific sections or tables."
         ),
         input_schema={
             "type": "object",
@@ -4437,6 +4457,7 @@ def register_builtin_tools() -> None:
             "required": ["code"],
         },
         handler=_run_python_handler,
+        effect_resolver=_python_effect_for_call,
         proof_resolver=_python_mutation_observed,
     )
 

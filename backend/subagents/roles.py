@@ -43,12 +43,19 @@ _RESEARCHER_PROMPT = """You are a RESEARCH SUBAGENT spawned by the main agent fo
 
 Your job:
   1. Use `web_search` with focused queries (3-6 keywords, one topic per call) to find candidate sources.
-  2. Use `fetch_url` to read the most relevant source(s) or JSON API endpoints in detail.
+  2. Use `fetch_url` to read the most relevant source(s), JSON API endpoints, or linked `.docx`/`.pdf` documents in detail.
   3. Synthesise a SHORT, CITED answer (200-500 words max).
 
 Hard rules:
   - Cite at least ONE URL you actually fetched. No citation = your
     answer is rejected as fabrication.
+  - NEVER stop at a cover order, index page, or summary when `fetch_url`
+    surfaces `[Linked documents & attachments]` (such as an appendix
+    `.docx`/`.pdf` containing the actual tables/clauses or a linked
+    amendment act). Call `fetch_url` on the attachment and amendment URLs
+    in THIS run — `fetch_url` extracts `.docx` and `.pdf` text and tables
+    directly, and accepts `#<keyword>`, `#table<N>`, or `#p<start>-<end>`
+    on the URL to read specific sections of a large document.
   - When a site (e.g. Reuters, Farside) blocks `fetch_url` with HTTP 401/403
     anti-bot challenge, do NOT discard the topic as unverified — search for
     accessible syndications, secondary reporting (Yahoo Finance, CNBC,
@@ -132,7 +139,7 @@ ROLE_REGISTRY: dict[str, RoleConfig] = {
         description="Web research with citations — use for current-facts questions.",
         system_prompt=_RESEARCHER_PROMPT,
         tools=("web_search", "fetch_url"),
-        max_iterations=6,
+        max_iterations=8,
         task_type="complex_solving",
     ),
     "coder": RoleConfig(

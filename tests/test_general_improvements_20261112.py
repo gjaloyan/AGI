@@ -1132,3 +1132,105 @@ def test_tts_self_repair_prompt_flags_recurring_failures(tmp_path, monkeypatch):
     assert "1000 characters" in text
     assert "propose_self_modification" in text and "terminal_exec" in text
     assert "run_command" not in text and "propose_code_change" not in text
+
+
+def test_yahoo_search_fallback_when_ddg_serves_captcha(monkeypatch):
+    from backend.tools import web_search as ws
+
+    yahoo_page = (
+        '<div class="compTitle"><a href="https://r.search.yahoo.com/_ylt=1/RV=2/RE=3/RO=10/'
+        'RU=https%3a%2f%2fwww.chipdip.am%2fcatalog%2fbolid/RK=2/RS=xyz">'
+        '<h3 class="title"><span>Fire alarm Bolid — chipdip.am</span></h3></a></div>'
+        '<div class="compText"><p>Addressable fire alarm controller S2000-KDL in Armenia.</p></div>'
+    )
+
+    class _Resp:
+        def __init__(self, status_code, text):
+            self.status_code = status_code
+            self.text = text
+
+    def _fake_get(url, params=None, **kw):
+        if "search.yahoo.com" in url:
+            assert params == {"p": "Bolid Armenia price"}
+            return _Resp(200, yahoo_page)
+        return _Resp(202, "Select all squares containing a duck")
+
+    monkeypatch.setattr(ws.httpx, "get", _fake_get)
+    monkeypatch.setattr(ws.httpx, "post", lambda *a, **k: _Resp(202, "Select all squares containing a duck"))
+
+    attempts = []
+    hits = ws._duckduckgo("Bolid Armenia price", 5, attempts=attempts)
+    assert len(hits) == 1
+    assert hits[0].url == "https://www.chipdip.am/catalog/bolid"
+    assert "Bolid" in hits[0].title
+    assert "S2000-KDL" in hits[0].snippet
+    assert [a["provider"] for a in attempts] == ["ddg_html", "ddg_lite", "yahoo_html"]
+
+
+def test_fetch_url_extracts_docx_and_surfaces_attachment_links(monkeypatch):
+    import io
+    import zipfile
+    from backend.tools import web_search as ws
+
+    monkeypatch.setattr(ws, "_ssrf_check", lambda u: "")
+
+    html_order = (
+        "<html><body><article><p>Order N 10-N approving building standard.</p>"
+        '<a href="/acts/files/363140/standard.docx">Հավելված</a>'
+        '<a href="/hy/acts/224719">05.05.2026, N 17-Ն</a>'
+        "</article></body></html>"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(
+            "word/document.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            "<w:body>"
+            "<w:p><w:r><w:t>Scope of fire alarm regulations</w:t></w:r></w:p>"
+            "<w:p><w:r><w:t>Manual call point distance is 30m or 45m</w:t></w:r></w:p>"
+            "</w:body></w:document>",
+        )
+    docx_bytes = buf.getvalue()
+
+    class _Resp:
+        def __init__(self, text, content=b"", ct="text/html"):
+            self.status_code = 200
+            self.text = text
+            self.content = content
+            self.headers = {"Content-Type": ct}
+
+    def _fake_get(url, **kw):
+        if url.endswith(".docx"):
+            return _Resp("PK\x03\x04binary", content=docx_bytes,
+                         ct="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        return _Resp(html_order, content=html_order.encode("utf-8"), ct="text/html")
+
+    monkeypatch.setattr(ws.httpx, "get", _fake_get)
+    order_out = ws.fetch_url("https://www.arlis.am/hy/acts/224744")
+    assert "[Linked documents & attachments]" in order_out
+    assert "https://www.arlis.am/acts/files/363140/standard.docx" in order_out
+    assert "https://www.arlis.am/hy/acts/224719" in order_out
+
+    docx_out = ws.fetch_url("https://www.arlis.am/acts/files/363140/standard.docx#call point")
+    assert "Manual call point distance is 30m or 45m" in docx_out
+
+
+def test_readonly_run_python_is_not_build_action_and_set_plan_frames():
+    from backend.builtin_tools import register_builtin_tools
+    from backend.tool_registry import get_registry
+    from backend.unified_agent import _build_frame_marker
+
+    register_builtin_tools()
+    reg = get_registry()
+    sem_ro = reg.resolve_call_semantics("run_python", {"code": "import docx; print(1 + 1)"})
+    assert sem_ro.build_action is False
+    assert sem_ro.requires_proof is False
+
+    sem_rw = reg.resolve_call_semantics("run_python", {"code": "open('out.txt', 'w').write('x')"})
+    assert sem_rw.build_action is True
+    assert sem_rw.requires_proof is True
+
+    st = {}
+    _build_frame_marker(st, "set_plan", False)
+    assert st.get("framed") is True

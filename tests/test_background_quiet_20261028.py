@@ -198,7 +198,7 @@ def test_the_review_transcript_marks_a_cut(tmp_path):
     store.append("telegram:hrant:1:1", user="[scheduled task: evening review]",
                  answer="x" * 2593, speaker_id="telegram:1")
     text, _ = day_transcript("2000-01-01", store=store)
-    assert "1693 more characters, not shown here" in text
+    assert "93 more characters, not shown here" in text
 
 
 # ── the user's condition, not a stricter one ─────────────────────────

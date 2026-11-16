@@ -125,7 +125,10 @@ def _searxng(query: str, max_results: int,
             title_value = item.get("title", "") or ""
             url_low = url_value.rstrip("/").lower()
             if not query_has_cjk:
-                if any(d in url_low for d in ("zhihu.com", "baidu.com")):
+                if any(d in url_low for d in (
+                    "zhihu.com", "baidu.com", "ithome.com.tw",
+                    "csdn.net", "bilibili.com",
+                )):
                     continue
                 if len(re.findall(r"[\u4e00-\u9fff]", title_value)) >= 3:
                     continue
@@ -481,9 +484,55 @@ def parse_ddg_lite(html: str, max_results: int) -> list[WebResult]:
     return out
 
 
+def _unwrap_yahoo_url(url: str) -> str:
+    """Yahoo search wraps result links in r.search.yahoo.com/.../RU=<encoded>/RK=..."""
+    if not url:
+        return url
+    m = re.search(r"/RU=([^/]+)/RK=", url)
+    if m:
+        return unquote(m.group(1))
+    return url
+
+
+def parse_yahoo_html(html: str, max_results: int) -> list[WebResult]:
+    """Parse search.yahoo.com HTML results.
+
+    Backed by Bing's index without Bing's scraper-poisoning or DDG's HTTP 202
+    CAPTCHA challenges (measured live on prod 2026-11-16 across Russian,
+    English, and Armenian queries).
+    """
+    out: list[WebResult] = []
+    seen: set[str] = set()
+    pattern = re.compile(
+        r'<a\b[^>]*href="([^"]+)"[^>]*>(?:(?!</a).)*?'
+        r'<h3\b[^>]*class="[^"]*\btitle\b[^"]*"[^>]*>(.*?)</h3>\s*</a>',
+        re.I | re.S,
+    )
+    snip_re = re.compile(
+        r'<div\b[^>]*class="[^"]*\bcompText\b[^"]*"[^>]*>(.*?)</div>',
+        re.I | re.S,
+    )
+    matches = list(pattern.finditer(html or ""))
+    for idx, m in enumerate(matches):
+        url = _unwrap_yahoo_url(_clean(m.group(1)))
+        if not url.startswith("http") or "search.yahoo.com" in url or url in seen:
+            continue
+        title = re.sub(r"\s+", " ", _clean(m.group(2))).strip()
+        if not title:
+            continue
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(html)
+        sm = snip_re.search(html[m.end():end])
+        snippet = re.sub(r"\s+", " ", _clean(sm.group(1))).strip() if sm else ""
+        seen.add(url)
+        out.append(WebResult(title=title, url=url, snippet=snippet))
+        if len(out) >= max_results:
+            break
+    return out
+
+
 def _duckduckgo(query: str, max_results: int,
                 attempts: list | None = None) -> list[WebResult]:
-    """DDG search over two independent endpoints (no API key required).
+    """DDG + Yahoo HTML search over independent endpoints (no API key required).
 
     Every attempt records provider / status / bytes / parsed / reason into
     `attempts` so an empty result set can say WHY — pre-fix all six failure
@@ -492,6 +541,7 @@ def _duckduckgo(query: str, max_results: int,
     endpoints = (
         ("ddg_html", "GET", "https://duckduckgo.com/html/", parse_ddg_html),
         ("ddg_lite", "POST", "https://lite.duckduckgo.com/lite/", parse_ddg_lite),
+        ("yahoo_html", "GET", "https://search.yahoo.com/search", parse_yahoo_html),
     )
     for name, method, url, parser in endpoints:
         rec = {"provider": name, "status": None, "bytes": 0, "parsed": 0,
@@ -501,7 +551,8 @@ def _duckduckgo(query: str, max_results: int,
                 r = httpx.post(url, data={"q": query}, headers=_BROWSER_HEADERS,
                                timeout=20.0, follow_redirects=True)
             else:
-                r = httpx.get(url, params={"q": query}, headers=_BROWSER_HEADERS,
+                q_param = {"p": query} if name == "yahoo_html" else {"q": query}
+                r = httpx.get(url, params=q_param, headers=_BROWSER_HEADERS,
                               timeout=20.0, follow_redirects=True)
         except Exception as e:
             rec["reason"] = f"{type(e).__name__}: {e}"[:160]
@@ -786,22 +837,251 @@ def _is_json_payload(body: str, content_type: str = "") -> bool:
     return False
 
 
+def _extract_document_links(html: str, base_url: str) -> str:
+    """Extract downloadable attachment / document / official-act links from HTML.
+
+    Pages like ARLIS (arlis.am/hy/acts/...) put the operative building code or
+    amendment in a linked `.docx`/`.pdf` attachment (`Հավելված`) or act-version
+    link while `trafilatura` strips `<a>` hrefs and returns only the 1.4 KB
+    cover order. Surfacing these links lets `fetch_url` and `researcher`
+    follow the primary document in the same turn instead of stopping early.
+    """
+    if not html or "<a" not in html.lower():
+        return ""
+    anchor_re = re.compile(
+        r'<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', re.I | re.S,
+    )
+    doc_pat = re.compile(
+        r"(\.(?:pdf|docx?|xlsx?|csv|zip)(?:$|[?#])"
+        r"|/acts/files/|/hy/acts/\d+|/en/acts/\d+|/download/|DocumentView\.aspx"
+        r"|հավելված|приложени|attachment|annex|appendix)",
+        re.I,
+    )
+    grouped: dict[str, list[str]] = {}
+    order: list[str] = []
+    base_norm = (base_url or "").rstrip("/")
+    for m in anchor_re.finditer(html):
+        raw_href = _html.unescape(m.group(1)).strip()
+        if not raw_href or raw_href.startswith(("#", "javascript:", "mailto:", "tel:")):
+            continue
+        abs_url = _urljoin(base_url, raw_href)
+        if abs_url.rstrip("/") == base_norm:
+            continue
+        low_url = abs_url.lower()
+        if any(skip in low_url for skip in (
+            "/print/", "facebook.com", "twitter.com", "linkedin.com", "t.me/share",
+        )):
+            continue
+        label = re.sub(r"\s+", " ", _clean(m.group(2))).strip()
+        if not doc_pat.search(f"{abs_url} {label}"):
+            continue
+        if abs_url not in grouped:
+            grouped[abs_url] = []
+            order.append(abs_url)
+        if label and label not in grouped[abs_url]:
+            grouped[abs_url].append(label)
+    if not order:
+        return ""
+    lines = ["[Linked documents & attachments]"]
+    for u in order[:12]:
+        lbl = " ".join(grouped[u])[:120].strip() or "document"
+        lines.append(f"- {lbl}: {u}")
+    return "\n".join(lines)
+
+
+def _extract_docx_bytes(raw_bytes: bytes, fragment: str, max_chars: int) -> "str | None":
+    """Extract paragraphs and tables from a .docx binary payload."""
+    import io
+    import zipfile
+    import xml.etree.ElementTree as ET
+
+    paras: list[tuple[int, str]] = []
+    tables: list[tuple[int, str]] = []
+    try:
+        import docx  # type: ignore
+        doc = docx.Document(io.BytesIO(raw_bytes))
+        for i, p in enumerate(doc.paragraphs):
+            t = (p.text or "").strip()
+            if t:
+                paras.append((i, t))
+        for ti, tbl in enumerate(doc.tables):
+            rows: list[str] = []
+            for row in tbl.rows:
+                dedup: list[str] = []
+                for c in row.cells:
+                    val = " ".join((c.text or "").split())
+                    if val and (not dedup or dedup[-1] != val):
+                        dedup.append(val)
+                if dedup:
+                    rows.append(" | ".join(dedup))
+            if rows:
+                tables.append((ti, "\n".join(rows)))
+    except Exception:
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+                xml_bytes = zf.read("word/document.xml")
+            root = ET.fromstring(xml_bytes)
+            for i, p_el in enumerate(root.iter("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}p")):
+                texts = [t_el.text for t_el in p_el.iter("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}t") if t_el.text]
+                joined = "".join(texts).strip()
+                if joined:
+                    paras.append((i, joined))
+        except Exception:
+            return None
+
+    if not paras and not tables:
+        return None
+
+    frag = (fragment or "").strip()
+    if frag:
+        m_tbl = re.fullmatch(r"table\s*(\d+)", frag, flags=re.I)
+        if m_tbl:
+            idx = int(m_tbl.group(1))
+            for ti, txt in tables:
+                if ti == idx:
+                    return f"[DOCX Table {ti}]\n{txt}"[:max_chars]
+        m_par = re.fullmatch(r"p(?:ara)?\s*(\d+)(?:\s*-\s*(\d+))?", frag, flags=re.I)
+        if m_par:
+            lo = int(m_par.group(1))
+            hi = int(m_par.group(2)) if m_par.group(2) else lo + 80
+            picked = [f"[{i}] {t}" for i, t in paras if lo <= i <= hi]
+            if picked:
+                return (f"[DOCX paragraphs {lo}..{hi}]\n" + "\n".join(picked))[:max_chars]
+        # Keyword search across paragraphs (±3 context) and tables
+        kw_low = frag.lower()
+        tokens = [tok for tok in re.split(r"\s+", kw_low) if len(tok) >= 2]
+        keep_pos: set[int] = set()
+        for pos, (_i, t) in enumerate(paras):
+            t_low = t.lower()
+            if kw_low in t_low or (tokens and all(tok in t_low for tok in tokens)):
+                for k in range(max(0, pos - 3), min(len(paras), pos + 4)):
+                    keep_pos.add(k)
+        matched_tables = [
+            f"[Table {ti}]\n{txt}" for ti, txt in tables
+            if kw_low in txt.lower() or (tokens and all(tok in txt.lower() for tok in tokens))
+        ]
+        matched_paras = [f"[{paras[pos][0]}] {paras[pos][1]}" for pos in sorted(keep_pos)]
+        if matched_tables or matched_paras:
+            parts = [f"[DOCX search #{frag}: {len(matched_paras)} paragraph(s), {len(matched_tables)} table(s)]"]
+            parts.extend(matched_tables)
+            parts.extend(matched_paras)
+            return "\n\n".join(parts)[:max_chars]
+
+    para_lines = [f"[{i}] {t}" for i, t in paras]
+    full_paras = "\n".join(para_lines)
+    full_tables = "\n\n".join(f"[Table {ti}]\n{txt}" for ti, txt in tables)
+    combined = (full_paras + ("\n\n" + full_tables if full_tables else "")).strip()
+    if len(combined) <= max_chars:
+        return combined
+
+    header = (
+        f"[DOCX document: {len(paras)} paragraphs, {len(tables)} tables, "
+        f"{len(combined):,} chars total. Tip: append #<keyword>, #p<start>-<end>, "
+        f"or #table<N> to the URL (e.g. url#table4 or url#p350-440) to read "
+        f"specific sections or tables.]"
+    )
+    table_overview: list[str] = []
+    if tables:
+        table_overview.append("[Tables overview]")
+        for ti, txt in tables[:25]:
+            if len(txt) <= 450:
+                table_overview.append(f"[Table {ti}]\n{txt}")
+            else:
+                first_row = txt.splitlines()[0][:140]
+                table_overview.append(f"[Table {ti}] ({len(txt)} chars, use #table{ti}): {first_row}")
+    overview_block = "\n".join(table_overview)
+    budget_for_paras = max(1000, max_chars - len(header) - len(overview_block) - 8)
+    out = header + "\n\n" + full_paras[:budget_for_paras]
+    if overview_block:
+        out += "\n\n" + overview_block
+    return out[:max_chars]
+
+
+def _extract_pdf_bytes(raw_bytes: bytes, fragment: str, max_chars: int) -> "str | None":
+    """Extract text from a PDF binary payload using PyMuPDF (fitz) when available."""
+    try:
+        import fitz  # type: ignore
+        doc = fitz.open(stream=raw_bytes, filetype="pdf")
+    except Exception:
+        return None
+    try:
+        pages: list[tuple[int, str]] = []
+        for idx, page in enumerate(doc, 1):
+            t = (page.get_text() or "").strip()
+            if t:
+                pages.append((idx, t))
+    finally:
+        try:
+            doc.close()
+        except Exception:
+            pass
+    if not pages:
+        return None
+    frag = (fragment or "").strip()
+    if frag:
+        m_pg = re.fullmatch(r"p(?:age)?\s*(\d+)", frag, flags=re.I)
+        if m_pg:
+            target = int(m_pg.group(1))
+            for idx, t in pages:
+                if idx == target:
+                    return f"[PDF Page {idx}/{len(pages)}]\n{t}"[:max_chars]
+        kw_low = frag.lower()
+        hits = [f"[PDF Page {idx}/{len(pages)}]\n{t}" for idx, t in pages if kw_low in t.lower()]
+        if hits:
+            return "\n\n".join(hits)[:max_chars]
+    joined = "\n\n".join(f"[PDF Page {idx}/{len(pages)}]\n{t}" for idx, t in pages)
+    return joined[:max_chars]
+
+
+def _extract_binary_document(
+    raw_bytes: bytes | None,
+    content_type: str,
+    url: str,
+    fragment: str,
+    max_chars: int,
+) -> "str | None":
+    if not raw_bytes or not isinstance(raw_bytes, (bytes, bytearray)):
+        return None
+    ct = (content_type or "").lower()
+    path_low = (url or "").split("?", 1)[0].split("#", 1)[0].lower()
+    b = bytes(raw_bytes)
+    if (
+        "wordprocessingml" in ct
+        or path_low.endswith(".docx")
+        or (b[:4] == b"PK\x03\x04" and b"word/document.xml" in b[:8192])
+    ):
+        return _extract_docx_bytes(b, fragment, max_chars)
+    if (
+        "application/pdf" in ct
+        or path_low.endswith(".pdf")
+        or b[:5] == b"%PDF-"
+    ):
+        return _extract_pdf_bytes(b, fragment, max_chars)
+    return None
+
+
 def fetch_url(url: str, max_chars: int = 8000) -> str:
-    blocked = _ssrf_check(url)
+    clean_url, _, raw_frag = (url or "").partition("#")
+    fragment = unquote(raw_frag).strip()
+    target_url = clean_url if clean_url else url
+    blocked = _ssrf_check(target_url)
     if blocked:
         return f"[fetch refused: {blocked}]"
     status = 0
     body = ""
+    raw_bytes: bytes | None = None
     content_type = ""
     # Hop by hop, because every hop is a URL this process was told to
     # fetch by someone else. `follow_redirects=True` checked the first
     # one and obeyed the rest.
-    current = url
+    current = target_url
     try:
         for _hop in range(_MAX_REDIRECTS + 1):
             r = httpx.get(current, timeout=30.0, follow_redirects=False,
                           headers=_BROWSER_HEADERS)
             status, body = r.status_code, r.text
+            rc = getattr(r, "content", None)
+            raw_bytes = bytes(rc) if isinstance(rc, (bytes, bytearray)) else None
             hdrs = getattr(r, "headers", None) or {}
             content_type = str(hdrs.get("Content-Type") or hdrs.get("content-type") or "")
             location = ""
@@ -823,6 +1103,14 @@ def fetch_url(url: str, max_chars: int = 8000) -> str:
     except Exception as e:
         return f"[fetch error: {e}]"
 
+    # Binary document fast-path (.docx / .pdf attachments, e.g. ARLIS standards).
+    if status < 400:
+        bin_doc = _extract_binary_document(
+            raw_bytes, content_type, current, fragment, max_chars,
+        )
+        if bin_doc is not None:
+            return bin_doc[:max_chars]
+
     # Structured JSON API responses (e.g. REST tickers, status endpoints)
     # are not HTML pages: running trafilatura on them logs "empty HTML tree"
     # and short JSON payloads (<600 chars) falsely trigger `looks_unreadable`
@@ -833,8 +1121,11 @@ def fetch_url(url: str, max_chars: int = 8000) -> str:
     # Prefer clean main-content extraction; fall back to the regex strip when
     # trafilatura is absent or the page has no article body (search-result
     # pages, JSON endpoints, tiny pages).
-    main = _extract_main_content(body, url) if status < 400 else None
+    main = _extract_main_content(body, current) if status < 400 else None
     text = main if main is not None else _regex_strip_html(body)
+    doc_links = _extract_document_links(body, current) if status < 400 else ""
+    if doc_links and len(text) + 2 < max_chars:
+        text = f"{text}\n\n{doc_links}" if text else doc_links
 
     # A bot wall is a fact about ACCESS, not about the topic. Say so, and keep
     # the body: pre-fix raise_for_status() discarded it and the model saw only

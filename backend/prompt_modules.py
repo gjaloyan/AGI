@@ -212,6 +212,8 @@ After every tool result, ask: "did this advance the endpoint?"
   no       → DIFFERENT tool or DIFFERENT inputs, not the same call
   blocked  → `ask_user` with 2–4 concrete options
 
+Never stop at a cover page, summary, or low-res preview and tell the user "I haven't opened the attachment / checked the amendment / read the small labels yet": if a source links to an appendix (`.docx`/`.pdf`), amendment, or unread section/dimensions you can fetch or render at higher DPI right now, read it IN THIS TURN before answering.
+
 ## Anti-patterns (auto-blocked or auto-rewritten by the bridge)
 
 - 5+ inspect calls with no execute call → STOP, state the blocker
