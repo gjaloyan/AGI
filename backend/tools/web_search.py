@@ -117,6 +117,10 @@ def _searxng(query: str, max_results: int,
         data = r.json()
         query_has_cjk = bool(re.search(r"[\u4e00-\u9fff]", query or ""))
         query_wants_wiki = "wikipedia" in (query or "").lower()
+        q_tokens = [
+            t.lower() for t in re.findall(r"\w{3,}", query or "")
+            if t.lower() not in _NEWS_NOISE_WORDS
+        ]
         hits: list[WebResult] = []
         for item in data.get("results", []):
             url_value = item.get("url") or ""
@@ -139,6 +143,14 @@ def _searxng(query: str, max_results: int,
             ):
                 continue
             raw_snippet = item.get("snippet") or item.get("content") or ""
+            eng = str(item.get("engine") or "").lower()
+            engs = [str(x).lower() for x in (item.get("engines") or [])]
+            if ("bing" in eng or "bing" in engs) and q_tokens:
+                hay = f"{title_value} {unquote(url_value)} {raw_snippet}".lower()
+                if not any(tok in hay for tok in q_tokens):
+                    # Bing anti-bot serves honeypot results (character.ai,
+                    # crazygames.com, google.com/chrome) with 0 query overlap.
+                    continue
             pub = str(item.get("publishedDate") or item.get("pubdate") or "").strip()
             if pub:
                 stamp = pub[:16].replace("T", " ")
@@ -956,15 +968,27 @@ def _extract_docx_bytes(raw_bytes: bytes, fragment: str, max_chars: int) -> "str
             if kw_low in t_low or (tokens and all(tok in t_low for tok in tokens)):
                 for k in range(max(0, pos - 3), min(len(paras), pos + 4)):
                     keep_pos.add(k)
-        matched_tables = [
-            f"[Table {ti}]\n{txt}" for ti, txt in tables
-            if kw_low in txt.lower() or (tokens and all(tok in txt.lower() for tok in tokens))
-        ]
+        matched_tables: list[str] = []
+        for ti, txt in tables:
+            t_low = txt.lower()
+            if kw_low in t_low or (tokens and all(tok in t_low for tok in tokens)):
+                if len(txt) <= 800:
+                    matched_tables.append(f"[Table {ti}]\n{txt}")
+                else:
+                    t_lines = txt.splitlines()
+                    kept_rows = [t_lines[0]] + [
+                        r_line for r_line in t_lines[1:]
+                        if kw_low in r_line.lower()
+                        or (tokens and any(tok in r_line.lower() for tok in tokens))
+                    ]
+                    matched_tables.append(
+                        f"[Table {ti} (matching rows)]\n" + "\n".join(kept_rows)[:1200]
+                    )
         matched_paras = [f"[{paras[pos][0]}] {paras[pos][1]}" for pos in sorted(keep_pos)]
         if matched_tables or matched_paras:
             parts = [f"[DOCX search #{frag}: {len(matched_paras)} paragraph(s), {len(matched_tables)} table(s)]"]
-            parts.extend(matched_tables)
             parts.extend(matched_paras)
+            parts.extend(matched_tables)
             return "\n\n".join(parts)[:max_chars]
 
     para_lines = [f"[{i}] {t}" for i, t in paras]
@@ -990,11 +1014,11 @@ def _extract_docx_bytes(raw_bytes: bytes, fragment: str, max_chars: int) -> "str
                 first_row = txt.splitlines()[0][:140]
                 table_overview.append(f"[Table {ti}] ({len(txt)} chars, use #table{ti}): {first_row}")
     overview_block = "\n".join(table_overview)
-    budget_for_paras = max(1000, max_chars - len(header) - len(overview_block) - 8)
-    out = header + "\n\n" + full_paras[:budget_for_paras]
+    parts_out = [header]
     if overview_block:
-        out += "\n\n" + overview_block
-    return out[:max_chars]
+        parts_out.append(overview_block)
+    parts_out.append(full_paras)
+    return "\n\n".join(parts_out)[:max_chars]
 
 
 def _extract_pdf_bytes(raw_bytes: bytes, fragment: str, max_chars: int) -> "str | None":
